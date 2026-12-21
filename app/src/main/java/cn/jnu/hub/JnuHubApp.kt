@@ -18,11 +18,8 @@ class JnuHubApp : Application() {
         // 但 OkHttp 的 CookieJar 是另一套存储，必须主动同步一次，
         // 否则会出现「WebView 有 Cookie、OkHttp 探测却说已过期」的假阴性。
         syncWebViewCookies()
-        // 临时诊断：验证 authUrl 纯 HTTP 链路是否可行（验证完会删掉）
-        Thread {
-            Thread.sleep(8000)
-            runCatching { cn.jnu.hub.feature.jw.JwApi.verifyAuthUrlChain() }
-        }.start()
+        // （已移除冷启动 8 秒后跑的 verifyAuthUrlChain 临时诊断：
+        //   它会用共享 CookieJar 额外请求教务并把 Set-Cookie 写回去，干扰 WebView 会话。）
         // gid_ 按账号绑定，冷启动先从本地恢复（真正的刷新在需要时进行）
         cn.jnu.hub.feature.jw.JwGidStore.init(this)
         cn.jnu.hub.feature.jw.JwSession.preloadGid()?.let {

@@ -134,15 +134,29 @@ class PersistentCookieJar(context: Context) : CookieJar {
             val manager = WebCookieManager.getInstance()
             hosts.forEach { host ->
                 val h = normalizeHost(host) ?: return@forEach
+                // 先读出该域名下**实际存在**的全部 Cookie 名。
+                // 旧实现只删 JSESSIONID / SERVERID / session_id 三个名字，
+                // 教务 AMP 的 MOD_AMP_AUTH / route / CASTGC / JNU_AUTH_VERIFY_TOKEN
+                // 全都没删掉，下一次会话会带着旧票继续与 CAS 互跳 → ERR_TOO_MANY_REDIRECTS。
+                val names = linkedSetOf("JSESSIONID", "SERVERID", "session_id")
+                listOf("https", "http").forEach { scheme ->
+                    runCatching { manager.getCookie("$scheme://$h/") }.getOrNull()
+                        ?.split(';')
+                        ?.forEach { pair ->
+                            val n = pair.trim().substringBefore('=').trim()
+                            if (n.isNotEmpty()) names.add(n)
+                        }
+                }
                 // WebView 的 setCookie 传过期时间即为删除
                 val expiry = "Thu, 01 Jan 1970 00:00:00 GMT"
-                listOf("https", "http").forEach { scheme ->
-                    listOf("$scheme://$h/", "$scheme://.$h/").forEach { url ->
-                        runCatching { manager.setCookie(url, "JSESSIONID=; Max-Age=0; Expires=$expiry; Path=/") }
-                        runCatching { manager.setCookie(url, "SERVERID=; Max-Age=0; Expires=$expiry; Path=/") }
-                        runCatching { manager.setCookie(url, "session_id=; Max-Age=0; Expires=$expiry; Path=/") }
+                names.forEach { name ->
+                    listOf("https", "http").forEach { scheme ->
+                        listOf("$scheme://$h/", "$scheme://.$h/").forEach { url ->
+                            runCatching { manager.setCookie(url, "$name=; Max-Age=0; Expires=$expiry; Path=/") }
+                        }
                     }
                 }
+                Log.i(TAG, "cleared $h cookies: " + names)
             }
             manager.flush()
             // OkHttp 侧整体清掉这些域
@@ -218,7 +232,33 @@ class PersistentCookieJar(context: Context) : CookieJar {
         persist()
     }
 
+    /**
+     * 在 block 执行期间忽略所有 Set-Cookie。
+     *
+     * 教务的 jwapp 接口对 OkHttp 恒返回 403，而 403 响应里**也带 Set-Cookie**
+     * （给被拒绝请求刷新的另一套会话值）。若把它收进共享 CookieJar，
+     * 再被 seedWebViewCookies() 灌回 WebView，就会顶掉 WebView 里本来正常的会话，
+     * 表现为教务页面在 CAS 与业务域之间无限重定向（ERR_TOO_MANY_REDIRECTS）。
+     *
+     * 所以 JwApi 的 OkHttp 探测只「读」Cookie，不「写」Cookie。
+     */
+    private val skipSave = ThreadLocal.withInitial { false }
+
+    fun <T> withoutSavingFromResponses(block: () -> T): T {
+        val prev = skipSave.get()
+        skipSave.set(true)
+        try {
+            return block()
+        } finally {
+            skipSave.set(prev)
+        }
+    }
+
     override fun saveFromResponse(url: HttpUrl, newCookies: List<Cookie>) {
+        if (skipSave.get()) {
+            Log.d(TAG, "skip Set-Cookie from " + url.host)
+            return
+        }
         val now = System.currentTimeMillis()
         synchronized(lock) {
             newCookies.forEach { c ->

@@ -311,7 +311,9 @@ private fun openJwWeb(context: android.content.Context) {
         context.startActivity(
             cn.jnu.hub.feature.jw.JwWebActivity.intent(
                 context,
-                cn.jnu.hub.core.network.JnuHosts.JW + "/new/index.html",
+                // 走教务自己的登录入口（/login?service=…），不要裸开 new/index.html：
+                // 后者跳过 jnu_authentication/public/verify，会话半失效时会被 CAS 与 amp 网关来回踢。
+                cn.jnu.hub.feature.jw.JwSession.WEBVIEW_ENTRY_URL,
                 "我的课表",
             ),
         )

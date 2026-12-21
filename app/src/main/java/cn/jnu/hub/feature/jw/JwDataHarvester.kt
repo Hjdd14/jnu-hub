@@ -159,26 +159,39 @@ object JwDataHarvester {
                                 Log.w(TAG, "harvest js error: " + payload.removePrefix(ERROR_PREFIX).take(160))
                             payload.startsWith("DIRECT:") -> {
                                 // 我们自己发起的请求最可信：立即采用，并让 grace 逻辑让位
-                                Log.d(TAG, "harvest captured DIRECT payload len=" + payload.length)
-                                pendingDirect = payload.removePrefix("DIRECT:")
-                                finish(Result.success(pendingDirect!!))
+                                val direct = payload.removePrefix("DIRECT:")
+                                Log.d(TAG, "harvest captured DIRECT payload len=" + direct.length)
+                                if (looksLikeHtml(direct)) {
+                                    // 教务缺 gid_ / 会话不完整时返回的是 403 HTML 错误页，
+                                    // 绝不能当成 JSON 数据交给解析器（否则用户只看到
+                                    // 「数据解析失败：响应不是合法 JSON（<!DOCTYPE html…）」）。
+                                    Log.w(TAG, "harvest DIRECT is HTML error page, not data: " + direct.take(120).replace("\n", " "))
+                                    finish(Result.failure(JwException.Network("教务返回了错误页面（可能是 403 或会话未同步），请重试一次")))
+                                } else {
+                                    pendingDirect = direct
+                                    finish(Result.success(direct))
+                                }
                             }
                             payload.startsWith("HOOK:") -> {
                                 val body = payload.removePrefix("HOOK:")
-                                Log.d(TAG, "harvest captured HOOK payload len=" + body.length + ", grace 900ms for DIRECT")
-                                // 页面自己发的可能不是目标接口；给自己发起的请求留一点时间先到
-                                if (!graceScheduled) {
-                                    graceScheduled = true
-                                    pendingHook = body
-                                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                                        val direct = pendingDirect
-                                        val shown = direct ?: pendingHook
-                                        Log.d(TAG, "harvest grace ended, using " + (if (direct != null) "DIRECT" else "HOOK"))
-                                        if (shown != null) finish(Result.success(shown))
-                                    }, 900L)
+                                if (looksLikeHtml(body)) {
+                                    Log.w(TAG, "harvest ignore HTML hook payload len=" + body.length)
                                 } else {
-                                    // 已经有 hook 在等待，保留更长的那个（通常是课表列表）
-                                    if (pendingHook == null || body.length > pendingHook!!.length) pendingHook = body
+                                    Log.d(TAG, "harvest captured HOOK payload len=" + body.length + ", grace 900ms for DIRECT")
+                                    // 页面自己发的可能不是目标接口；给自己发起的请求留一点时间先到
+                                    if (!graceScheduled) {
+                                        graceScheduled = true
+                                        pendingHook = body
+                                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                                            val direct = pendingDirect
+                                            val shown = direct ?: pendingHook
+                                            Log.d(TAG, "harvest grace ended, using " + (if (direct != null) "DIRECT" else "HOOK"))
+                                            if (shown != null) finish(Result.success(shown))
+                                        }, 900L)
+                                    } else {
+                                        // 已经有 hook 在等待，保留更长的那个（通常是课表列表）
+                                        if (pendingHook == null || body.length > pendingHook!!.length) pendingHook = body
+                                    }
                                 }
                             }
                             else -> finish(Result.success(payload))
@@ -310,6 +323,12 @@ object JwDataHarvester {
                     " scale=" + scale + " view=" + view.width + "x" + view.height + ")",
             )
         }.onFailure { Log.w(TAG, "tapAt failed", it) }
+    }
+
+    /** 拦截到的载荷是否是 HTML 页面（错误页 / 登录页），而不是 JSON 数据 */
+    private fun looksLikeHtml(body: String): Boolean {
+        val t = body.trimStart()
+        return t.startsWith("<")
     }
 
     /**

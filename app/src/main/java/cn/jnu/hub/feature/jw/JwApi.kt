@@ -218,6 +218,30 @@ object JwApi {
         }
     }
 
+    /**
+     * harvest 前确保有 gid_。没有时调用 [JwSession.refreshGid]（隐藏 WebView 打开门户并点开应用）。
+     * 带 30 秒冷却，避免失败时每次请求都白等一次探测。
+     */
+    @Volatile
+    private var gidEnsureFailedAt: Long = 0L
+
+    private suspend fun ensureGidForHarvest(ctx: android.content.Context) {
+        if (!JwSession.currentGid.isNullOrBlank()) return
+        val now = System.currentTimeMillis()
+        if (now - gidEnsureFailedAt < 30_000L) {
+            Log.w("JwApi", "gid_ still missing, skip refresh (cooldown)")
+            return
+        }
+        Log.i("JwApi", "gid_ missing before harvest -> refresh from portal")
+        val ok = runCatching { JwSession.refreshGid(ctx) }.getOrDefault(false)
+        if (ok) {
+            Log.i("JwApi", "gid_ acquired = " + JwSession.currentGid?.take(16) + "…")
+        } else {
+            gidEnsureFailedAt = now
+            Log.w("JwApi", "gid_ refresh failed before harvest")
+        }
+    }
+
     /** 走页面取数；失败时抛出【harvest 的异常】而不是 OkHttp 的，便于上层区分 */
     private suspend fun harvestOrThrow(
         ctx: android.content.Context,
@@ -227,6 +251,11 @@ object JwApi {
         appLabel: String,
         appPath: String,
     ): String = try {
+        // 关键：子应用入口必须带 gid_（按账号、按会话生成）。
+        // 重装/清数据后本地 gid_ 为空，若直接走 harvest 的「直接导航子应用页」，
+        // 教务会返回 403 HTML 页面，被误当成接口响应 → 「响应不是合法 JSON（<!DOCTYPE html…）」。
+        // 所以在 harvest 之前先确保 gid_ 存在（复用已登录的 WebView 会话从门户取一次）。
+        ensureGidForHarvest(ctx)
         JwDataHarvester.harvest(ctx, marker, path, body, appLabel, appPath)
     } catch (h: Throwable) {
         android.util.Log.w("JwApi", "harvest failed for " + marker + ": " + h.message)
@@ -252,8 +281,10 @@ object JwApi {
 
         // 手动跟随重定向：否则 OkHttp 会把 302→CAS 页面的 JSON 响应体当成数据，
         // 永远拿不到「被踢回登录页」这个信号。
+        // 重要：探测期间不让 OkHttp 的 Set-Cookie（尤其是 403 自带的那份）
+        // 写进共享 CookieJar，否则会污染 WebView 侧的正常教务会话 → 重定向循环。
         val executed = try {
-            executeFollowing(request)
+            HttpClient.cookieJar().withoutSavingFromResponses { executeFollowing(request) }
         } catch (t: Throwable) {
             throw JwException.Network(t.message ?: "网络连接失败")
         }

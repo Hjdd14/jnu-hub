@@ -54,7 +54,15 @@ class JwWebActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val url = intent.getStringExtra(EXTRA_URL).orEmpty().ifBlank { JwWebApps.TIMETABLE.url }
+        val requested = intent.getStringExtra(EXTRA_URL).orEmpty()
+        // 裸门户首页必须走教务自己的登录入口（/login?service=…）才能完成
+        // jnu_authentication/public/verify 换票；直接开 new/index.html 在会话半失效时
+        // 容易在 amp-auth-adapter 与 CAS 之间来回跳。
+        val url = if (requested.isBlank() || requested.contains("/new/index.html")) {
+            JwSession.WEBVIEW_ENTRY_URL
+        } else {
+            requested
+        }
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "教务系统" }
 
         seedCookies()
@@ -124,7 +132,15 @@ class JwWebActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    /** 把 OkHttp 侧的 cookie 推给 WebView，省掉一次重新登录 */
+    /**
+     * 把 OkHttp 侧的 Cookie 补偿性地推给 WebView。
+     *
+     * 规则（都是为了避免重定向循环）：
+     * - 不推教务域 jw.jnu.edu.cn 与 CAS 网关（icas/auth4/auth7）：
+     *   它们是 WebView 自己登录链的产物，OkHttp 侧可能是旧值或被 403 污染的副本；
+     * - 其余域只在 WebView **没有同名 Cookie** 时才写，不覆盖 WebView 的权威值；
+     * - 只写 https，保留原始 Path 与 Secure，不再往 http 复制一份。
+     */
     private fun seedCookies() {
         runCatching {
             val cm = CookieManager.getInstance()
@@ -132,21 +148,32 @@ class JwWebActivity : ComponentActivity() {
             cm.setAcceptThirdPartyCookies(WebView(this), true)
             val snapshot = HttpClient.cookieJar().snapshot()
             var pushed = 0
+            var skipped = 0
             snapshot.forEach { c ->
                 val host = if (c.domain.startsWith(".")) c.domain.substring(1) else c.domain
+                if (host == JwSession.JW_HOST || host.contains("icas.") ||
+                    host.contains("auth4.") || host.contains("auth7.")
+                ) return@forEach
+                val existing = listOf("https", "http").joinToString("; ") { scheme ->
+                    runCatching { cm.getCookie("$scheme://$host/") }.getOrNull().orEmpty()
+                }
+                val names = existing.split(';').map { it.trim().substringBefore('=').trim() }.toSet()
+                if (c.name in names) {
+                    skipped++
+                    return@forEach
+                }
                 val value = buildString {
                     append(c.name).append('=').append(c.value)
-                    if (c.path.isNotBlank()) append("; Path=").append(c.path)
+                    append("; Path=").append(c.path.ifBlank { "/" })
+                    if (c.secure) append("; Secure")
                 }
-                listOf("https", "http").forEach { scheme ->
-                    runCatching {
-                        cm.setCookie("$scheme://$host/", value)
-                        pushed++
-                    }
+                runCatching {
+                    cm.setCookie("https://$host/", value)
+                    pushed++
                 }
             }
             cm.flush()
-            Log.i(TAG, "seeded $pushed cookies into webview")
+            Log.i(TAG, "seeded $pushed cookies into webview (keptExisting=$skipped)")
         }.onFailure { Log.w(TAG, "seed cookies failed", it) }
     }
 
@@ -157,6 +184,8 @@ class JwWebActivity : ComponentActivity() {
         var title by remember { mutableStateOf(initialTitle) }
         var webRef = remember { mutableStateOf<WebView?>(null) }
         var failed by remember { mutableStateOf(false) }
+        // 是否是「重定向次数过多」类错误（旧会话与缓存冲突导致 CAS ↔ 业务域互跳）
+        var loopDetected by remember { mutableStateOf(false) }
         var reloadKey by remember { mutableIntStateOf(0) }
         // 门户首页才有应用入口；进到业务页后这条提示就没意义了
         var showGuide by remember { mutableStateOf(true) }
@@ -327,7 +356,16 @@ class JwWebActivity : ComponentActivity() {
                                 ) {
                                     if (req?.isForMainFrame != true) return
                                     failed = true
-                                    Log.w(TAG, "main frame error " + err?.errorCode + " " + req.url)
+                                    val desc = err?.description?.toString().orEmpty()
+                                    loopDetected = err?.errorCode == -310 ||
+                                        desc.contains("TOO_MANY_REDIRECTS", ignoreCase = true) ||
+                                        desc.contains("redirect", ignoreCase = true) && desc.contains("many", ignoreCase = true)
+                                    Log.w(
+                                        TAG,
+                                        "main frame error code=" + err?.errorCode +
+                                            " desc=" + desc + " url=" + req.url +
+                                            " redirectLoop=" + loopDetected,
+                                    )
                                 }
 
                                 override fun shouldOverrideUrlLoading(
@@ -377,18 +415,36 @@ class JwWebActivity : ComponentActivity() {
                         modifier = Modifier.align(Alignment.Center).padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text("页面加载失败", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (loopDetected) "教务登录状态冲突" else "页面加载失败",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "可能是网络问题或教务系统维护中。",
+                            if (loopDetected) {
+                                "教务页面在统一认证与业务系统之间反复跳转（重定向次数过多）。" +
+                                    "通常是旧的教务会话与本机缓存冲突，清理教务缓存后重新登录即可。"
+                            } else {
+                                "可能是网络问题或教务系统维护中。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(16.dp))
                         FilledTonalButton(onClick = {
-                            failed = false
-                            reloadKey++
-                        }) { Text("重试") }
+                            if (loopDetected) {
+                                Log.i(TAG, "redirect loop → clear jw cookies and reload login entry")
+                                // 彻底清掉 WebView + OkHttp 两侧的教务 Cookie（含 MOD_AMP_AUTH / route / CASTGC 等）
+                                runCatching { HttpClient.cookieJar().clearWebViewDomain(listOf(JnuHosts.JW)) }
+                                loopDetected = false
+                                failed = false
+                                // 重新走教务登录入口，让 CAS 重新换票
+                                webRef.value?.loadUrl(JwSession.WEBVIEW_ENTRY_URL)
+                            } else {
+                                failed = false
+                                reloadKey++
+                            }
+                        }) { Text(if (loopDetected) "清理教务缓存并重新登录" else "重试") }
                     }
                 }
                 }   // Box

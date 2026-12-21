@@ -462,14 +462,36 @@ object JwSession {
         runCatching {
             val cm = android.webkit.CookieManager.getInstance()
             cm.setAcceptCookie(true)
+            var pushed = 0
+            var skipped = 0
             HttpClient.cookieJar().snapshot()
                 .filter { it.domain.endsWith("jnu.edu.cn") }
+                // 绝不把 CAS / 认证网关的 Cookie 灌进 WebView：
+                // 它们是 HttpOnly 且由 CAS 自己管理，伪造副本会让 CAS 认为票据无效 → 重定向循环
+                .filterNot {
+                    it.domain.contains("icas.") || it.domain.contains("auth4.") || it.domain.contains("auth7.")
+                }
                 .forEach { c ->
-                    cm.setCookie("https://" + c.domain + "/", c.name + "=" + c.value + "; Path=/")
-                    cm.setCookie("http://" + c.domain + "/", c.name + "=" + c.value + "; Path=/")
+                    // 关键：WebView 里**已经有同名 Cookie 就绝不覆盖**。
+                    // WebView 才是会话的权威来源；OkHttp 侧可能是旧值/被 403 污染的副本。
+                    val existing = runCatching { cm.getCookie("https://" + c.domain + "/") }.getOrNull().orEmpty() +
+                        runCatching { cm.getCookie("http://" + c.domain + "/") }.getOrNull().orEmpty()
+                    val names = existing.split(';').map { it.trim().substringBefore('=') }.toSet()
+                    if (c.name in names) {
+                        skipped++
+                        return@forEach
+                    }
+                    // 保留原始 Path / Secure；只在 https 下写入，不再往 http 复制一份
+                    val value = buildString {
+                        append(c.name).append('=').append(c.value)
+                        append("; Path=").append(c.path.ifBlank { "/" })
+                        if (c.secure) append("; Secure")
+                    }
+                    cm.setCookie("https://" + c.domain + "/", value)
+                    pushed++
                 }
             cm.flush()
-            Log.d(TAG, "seeded webview cookies for jnu.edu.cn")
+            Log.d(TAG, "seeded webview cookies (jnu.edu.cn): pushed=" + pushed + " keptExisting=" + skipped)
         }.onFailure { Log.w(TAG, "seed webview cookies failed", it) }
     }
 
